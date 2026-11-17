@@ -234,6 +234,26 @@
   }
   .sub-fields.open{ max-height:200px; }
 
+  .mic-dot{
+    display:inline-block; width:7px; height:7px; border-radius:50%;
+    background:var(--sub); margin-right:6px; vertical-align:middle;
+  }
+  .mic-dot.on{ background:var(--danger); animation:micPulse 1.4s ease-in-out infinite; }
+  @keyframes micPulse{ 0%,100%{ opacity:1; } 50%{ opacity:.3; } }
+
+  .text-input{
+    width:96px;
+    text-align:center;
+    background:var(--panel-2);
+    color:var(--text);
+    border:1px solid var(--line);
+    border-radius:10px;
+    padding:8px 10px;
+    font-family:inherit;
+    font-size:14px;
+  }
+  .text-input:focus{ outline:none; border-color:var(--amber); }
+
   .footnote{
     text-align:center;
     font-size:12px;
@@ -341,11 +361,43 @@
         <span class="switch-track"></span>
       </label>
     </div>
+
+    <div class="field">
+      <div>
+        <div class="field-label">음성 명령</div>
+        <div class="field-hint"><span class="mic-dot" id="micDot"></span><span id="voiceHintText">말로 시작 (마이크 권한 필요)</span></div>
+      </div>
+      <label class="switch">
+        <input id="voiceToggle" type="checkbox">
+        <span class="switch-track"></span>
+      </label>
+    </div>
+
+    <div id="voiceFields" class="sub-fields">
+      <div class="field">
+        <div>
+          <div class="field-label">시작 명령어</div>
+          <div class="field-hint">이 말을 하면 시작</div>
+        </div>
+        <input id="voiceWord" class="text-input" type="text" value="시작" maxlength="10" autocomplete="off">
+      </div>
+      <div class="field">
+        <div>
+          <div class="field-label">실행 중 음성 정지</div>
+          <div class="field-hint">"정지" "멈춰" "그만" · 켜면 알람 음량이 작아질 수 있음</div>
+        </div>
+        <label class="switch">
+          <input id="voiceStopToggle" type="checkbox">
+          <span class="switch-track"></span>
+        </label>
+      </div>
+    </div>
   </div>
 
   <div class="footnote" id="footnote">
     화면 켜짐 유지를 켜두면 실행 중 화면이 꺼지지 않습니다.<br>
-    다만 다른 앱으로 완전히 전환하면 브라우저 특성상 소리가 멈출 수 있으니, 실행 중에는 이 화면에 머물러 주세요.
+    다만 다른 앱으로 완전히 전환하면 브라우저 특성상 소리가 멈출 수 있으니, 실행 중에는 이 화면에 머물러 주세요.<br>
+    음성 명령은 사파리 탭에서 사용하고, 켜 두는 동안은 화면이 계속 켜져 있습니다.
   </div>
 </div>
 
@@ -361,6 +413,21 @@
   const soundSelect = $('soundSelect');
   const wakeLockToggle = $('wakeLockToggle');
   const wakeLockHint = $('wakeLockHint');
+  const voiceToggle = $('voiceToggle');
+  const voiceFields = $('voiceFields');
+  const voiceWordInput = $('voiceWord');
+  const voiceStopToggle = $('voiceStopToggle');
+  const voiceHintText = $('voiceHintText');
+  const micDot = $('micDot');
+
+  // 음성 인식 상태 (아래 voice 블록에서 사용)
+  let voiceOn = false;
+  let recog = null;
+  let recogRunning = false;
+  let lastVoiceAction = 0;
+  let lastHeard = '';
+  let voiceError = '';
+  let errorStreak = 0;
 
   const startBtn = $('startBtn');
   const resetBtn = $('resetBtn');
@@ -467,6 +534,8 @@
   }
 
   function releaseWakeLock(){
+    // 음성 명령으로 듣는 동안에는 화면이 꺼지면 인식이 멈추므로 잠금을 유지
+    if(voiceOn && wakeLockToggle.checked) return;
     if(wakeLock){
       wakeLock.release().catch(()=>{});
       wakeLock = null;
@@ -474,13 +543,13 @@
   }
 
   document.addEventListener('visibilitychange', ()=>{
-    if(document.visibilityState === 'visible' && (state === 'running' || state === 'resting')){
+    if(document.visibilityState === 'visible' && (state === 'running' || state === 'resting' || voiceOn)){
       requestWakeLock();
     }
   });
 
   wakeLockToggle.addEventListener('change', ()=>{
-    if(state === 'running' || state === 'resting'){
+    if(state === 'running' || state === 'resting' || voiceOn){
       if(wakeLockToggle.checked){ requestWakeLock(); } else { releaseWakeLock(); }
     }
   });
@@ -548,6 +617,7 @@
     phaseTotalMs = seconds * 1000;
     phaseEndAt = performance.now() + phaseTotalMs;
     state = kind;
+    syncVoice();
     updateDisplay();
   }
 
@@ -577,6 +647,7 @@
     state = 'done';
     cancelAnimationFrame(rafId);
     releaseWakeLock();
+    syncVoice();
     playFinish();
     phaseTag.textContent = '완료';
     phaseTag.className = 'phase-tag idle';
@@ -619,6 +690,7 @@
     cancelAnimationFrame(rafId);
     releaseWakeLock();
     state = 'idle';
+    syncVoice();
     startBtn.textContent = '시작';
     startBtn.classList.remove('stop');
     setInputsDisabled(false);
@@ -631,6 +703,7 @@
     cancelAnimationFrame(rafId);
     releaseWakeLock();
     state = 'idle';
+    syncVoice();
     repDone = 0;
     config = readConfig();
     startBtn.textContent = '시작';
@@ -646,6 +719,179 @@
     progressFill.style.width = '0%';
     progressFill.className = 'progress-fill';
   }
+
+  // ---- voice command (Web Speech API) ----
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  const STOP_WORDS = ['정지','멈춰','그만','스톱','stop'];
+  let voiceIdleHint = '말로 시작 (마이크 권한 필요)';
+
+  function normalize(s){
+    return String(s).replace(/[\s.,!?]/g,'').toLowerCase();
+  }
+
+  function isIdleState(){
+    return state === 'idle' || state === 'done';
+  }
+
+  // 지금 마이크를 켜 둘지 여부: 대기/완료 상태에서는 항상, 실행 중에는 '음성 정지' 옵션이 켜진 경우만
+  function shouldListen(){
+    if(!voiceOn) return false;
+    if(isIdleState()) return true;
+    return voiceStopToggle.checked;
+  }
+
+  function refreshVoiceStatus(){
+    let text;
+    let on = false;
+    if(voiceError){
+      text = voiceError;
+    } else if(!voiceOn){
+      text = voiceIdleHint;
+    } else if(!shouldListen()){
+      text = '실행 중에는 일시 중지됩니다';
+    } else {
+      on = recogRunning;
+      const word = voiceWordInput.value.trim() || '시작';
+      text = lastHeard ? ('듣는 중 · 인식: ' + lastHeard.slice(-20)) : ('듣는 중 · "' + word + '"라고 말하세요');
+    }
+    voiceHintText.textContent = text;
+    micDot.classList.toggle('on', on);
+  }
+
+  function ensureRecog(){
+    if(recog) return recog;
+    recog = new SR();
+    recog.lang = 'ko-KR';
+    recog.continuous = true;
+    recog.interimResults = true;
+    recog.maxAlternatives = 1;
+
+    recog.onstart = ()=>{
+      recogRunning = true;
+      refreshVoiceStatus();
+    };
+    recog.onend = ()=>{
+      recogRunning = false;
+      refreshVoiceStatus();
+      // 사파리는 일정 시간 뒤 인식을 스스로 끝내므로, 계속 들어야 하면 다시 시작
+      if(shouldListen()){ setTimeout(startRecog, 300); }
+    };
+    recog.onerror = (e)=>{
+      const code = e && e.error;
+      if(code === 'not-allowed'){
+        failVoice('마이크 권한이 거부되었습니다 (사파리 설정에서 허용 필요)');
+      } else if(code === 'service-not-allowed'){
+        failVoice('이 환경에서는 음성 인식을 쓸 수 없습니다 (사파리 탭에서 열어보세요)');
+      } else if(code === 'audio-capture'){
+        failVoice('마이크를 사용할 수 없습니다');
+      } else if(code !== 'no-speech' && code !== 'aborted'){
+        errorStreak += 1;
+        if(errorStreak >= 5){ failVoice('음성 인식이 반복해서 실패해 껐습니다'); }
+      }
+    };
+    recog.onresult = (e)=>{
+      errorStreak = 0;
+      let text = '';
+      for(let i = e.resultIndex; i < e.results.length; i++){
+        text += e.results[i][0].transcript;
+      }
+      lastHeard = text.trim();
+      refreshVoiceStatus();
+      handleVoice(text);
+    };
+    return recog;
+  }
+
+  function startRecog(){
+    if(!SR || recogRunning || !shouldListen()) return;
+    try{ ensureRecog().start(); }catch(err){ /* 이미 시작된 경우 등 무시 */ }
+  }
+
+  function stopRecog(){
+    if(recog && recogRunning){
+      try{ recog.stop(); }catch(err){}
+    }
+  }
+
+  function syncVoice(){
+    if(shouldListen()){ startRecog(); } else { stopRecog(); }
+    refreshVoiceStatus();
+  }
+
+  function failVoice(msg){
+    voiceError = msg;
+    voiceOn = false;
+    voiceToggle.checked = false;
+    voiceFields.classList.remove('open');
+    stopRecog();
+    if(isIdleState()) releaseWakeLock();
+    refreshVoiceStatus();
+  }
+
+  // 명령을 처리한 뒤 인식 버퍼를 비워 같은 발화가 두 번 처리되지 않게 함
+  function clearRecogBuffer(){
+    lastHeard = '';
+    if(recog && recogRunning){
+      try{ recog.abort(); }catch(err){}
+    }
+  }
+
+  function handleVoice(raw){
+    const text = normalize(raw);
+    if(!text) return;
+    const now = Date.now();
+    if(now - lastVoiceAction < 2000) return;
+
+    const startWord = normalize(voiceWordInput.value) || '시작';
+    if(isIdleState()){
+      if(text.includes(startWord)){
+        lastVoiceAction = now;
+        clearRecogBuffer();
+        start();
+      }
+    } else if(voiceStopToggle.checked && STOP_WORDS.some(w => text.includes(w))){
+      lastVoiceAction = now;
+      clearRecogBuffer();
+      stop();
+    }
+  }
+
+  // iOS는 사용자 터치 안에서 소리를 한 번 재생해야 이후 음성으로 시작해도 알람이 울림
+  function unlockAudio(){
+    ensureAudio();
+    try{
+      const src = audioCtx.createBufferSource();
+      src.buffer = audioCtx.createBuffer(1, 1, 22050);
+      src.connect(audioCtx.destination);
+      src.start(0);
+    }catch(err){}
+  }
+
+  voiceToggle.addEventListener('change', ()=>{
+    voiceOn = voiceToggle.checked;
+    voiceFields.classList.toggle('open', voiceOn);
+    if(voiceOn){
+      voiceError = '';
+      lastHeard = '';
+      errorStreak = 0;
+      unlockAudio();
+      requestWakeLock();
+    } else if(isIdleState()){
+      releaseWakeLock();
+    }
+    syncVoice();
+  });
+
+  voiceStopToggle.addEventListener('change', syncVoice);
+  voiceWordInput.addEventListener('input', refreshVoiceStatus);
+
+  if(!SR){
+    voiceToggle.disabled = true;
+    voiceIdleHint = '이 브라우저는 음성 인식을 지원하지 않습니다';
+  } else if(window.navigator.standalone === true){
+    voiceIdleHint = '홈 화면 앱 모드에서는 안 될 수 있어요 (사파리 탭에서 사용)';
+  }
+  refreshVoiceStatus();
 
   startBtn.addEventListener('click', ()=>{
     if(state === 'idle' || state === 'done'){
